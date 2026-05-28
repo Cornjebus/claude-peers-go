@@ -509,12 +509,33 @@ func runServer(ctx context.Context) error {
 
 	t := newMCPTransport()
 
-	defer func() {
+	// T15: graceful shutdown -- release the broker registration (and our agent
+	// name) and remove the session-state file. Wrapped in sync.OnceFunc so the
+	// two paths that can trigger it don't double-fire:
+	//   1. stdin EOF -- the parent claude process exited, closing our pipe.
+	//   2. a trapped signal (SIGINT/SIGTERM/SIGHUP) -- e.g. the user closing the
+	//      terminal window, which delivers SIGHUP to the process group.
+	// Pre-T15 only path 1 unregistered; a terminal close (path 2) bypassed the
+	// defer entirely, leaving the name held for the full stale_timeout (300s).
+	shutdown := sync.OnceFunc(func() {
 		brokerFetch("/unregister", UnregisterRequest{ID: session.Get()}, nil)
 		logMCP("Unregistered from broker")
 		if sessionStatePath != "" {
 			os.Remove(sessionStatePath)
 		}
+	})
+	defer shutdown()
+
+	// The main read loop blocks on stdin and does not select on ctx, so a signal
+	// alone never reaches the defer above. Watch ctx here, run the unregister
+	// explicitly, then exit -- so a closed terminal releases the name at once
+	// instead of after stale_timeout. The important cleanup (unregister + state
+	// file) is done before os.Exit; remaining defers only stop goroutines that
+	// die with the process anyway.
+	go func() {
+		<-ctx.Done()
+		shutdown()
+		os.Exit(0)
 	}()
 
 	var wg sync.WaitGroup

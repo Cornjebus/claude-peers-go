@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -30,7 +31,13 @@ func main() {
 		os.Exit(1)
 	}
 
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
+	// Trap SIGTERM and SIGHUP in addition to SIGINT. Closing a terminal window
+	// delivers SIGHUP to the foreground process group, which includes the MCP
+	// server child; pre-T15 only os.Interrupt was trapped, so a terminal close
+	// killed the server before its graceful /unregister ran, leaving the
+	// session's agent name held for the full stale_timeout. See episode
+	// corn-name-reclaim-race-opus48.
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer cancel()
 
 	switch os.Args[1] {
