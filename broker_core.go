@@ -832,9 +832,10 @@ func runBroker(ctx context.Context) error {
 	}
 	defer b.db.Close()
 
-	// Rate limiters: 10 req/min for send-message, 5 req/min for register.
+	// Rate limiters: 10 req/min for send-message (per IP), register limiter is
+	// keyed PER AGENT IDENTITY (cwd), not per IP -- see the /register handler.
 	sendRL := newRateLimiter(10, time.Minute)
-	registerRL := newRateLimiter(5, time.Minute)
+	registerRL := newRateLimiter(20, time.Minute)
 
 	mux := http.NewServeMux()
 
@@ -961,13 +962,26 @@ func runBroker(ctx context.Context) error {
 	})
 
 	mux.HandleFunc("POST /register", requireCapability("peer/register", func(w http.ResponseWriter, r *http.Request) {
-		if !registerRL.allow(stripPort(r.RemoteAddr)) {
-			writeRateLimited(w)
-			return
-		}
 		req, err := decodeBody[RegisterRequest](r)
 		if err != nil {
 			http.Error(w, err.Error(), 400)
+			return
+		}
+		// Rate-limit PER AGENT IDENTITY (cwd), not per IP. Every fleet agent
+		// registers from 127.0.0.1, so an IP-keyed limit forces the whole fleet
+		// to share one budget. Claude Code periodically SIGINTs + restarts each
+		// MCP server (e.g. when the supervisor injects /mcp Reconnect, or on a
+		// laptop-wake mass event); those legitimate re-registers were tripping
+		// the shared 5/min limit and 429-killing whichever agents landed past
+		// the budget, leaving their claude-peers MCP permanently dead (147
+		// such kills in a single day). Keying by cwd gives each agent its own
+		// budget and still caps a genuine single-cwd ghost-storm at its source.
+		rlKey := req.CWD
+		if rlKey == "" {
+			rlKey = stripPort(r.RemoteAddr)
+		}
+		if !registerRL.allow(rlKey) {
+			writeRateLimited(w)
 			return
 		}
 		resp := b.register(req)
